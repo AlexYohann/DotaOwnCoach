@@ -58,7 +58,18 @@ jobs:
           # Papéis, estrutura e dados, como no guia de backup do Supabase.
           supabase db dump --remote="$SUPABASE_DB_URL" --role-only -f backup/roles.sql
           supabase db dump --remote="$SUPABASE_DB_URL" -f backup/schema.sql
-          supabase db dump --remote="$SUPABASE_DB_URL" --data-only --use-copy -f backup/data.sql
+          # Fora dos dados: tabelas internas do Storage em que o usuário
+          # `postgres` não pode inserir nem num projeto novo. Mesmo vazias, o
+          # COPY delas derrubava a restauração inteira ("permission denied for
+          # table buckets_vectors", achado no teste de restauração de
+          # 2026-11-29). O site não usa Storage.
+          supabase db dump --remote="$SUPABASE_DB_URL" --data-only --use-copy \
+            -x storage.buckets_vectors -x storage.vector_indexes \
+            -f backup/data.sql
+          if grep -qE '^COPY "storage"."(buckets_vectors|vector_indexes)"' backup/data.sql; then
+            echo "::error::O dump ainda tem storage.buckets_vectors/vector_indexes."
+            exit 1
+          fi
 
       # Um backup vazio que "deu certo" é pior que um erro: confere o conteúdo.
       - name: Conferir o que foi exportado

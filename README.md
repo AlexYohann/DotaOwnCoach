@@ -178,6 +178,10 @@ Cada versão tem uma tag (`vX.Y.Z`) no GitHub, e todo push na `main` publica na 
     --file backup/roles.sql --file backup/schema.sql \
     --command 'SET session_replication_role = replica' --file backup/data.sql
   ```
+  - **Backup de antes de 30/11/2026:** ele traz duas tabelas internas do Storage (vazias) em que o usuário `postgres` não pode inserir, e a restauração para em `permission denied for table buckets_vectors`. Antes do `psql`, tire-as do arquivo: `sed -i '/^COPY "storage"."\(buckets_vectors\|vector_indexes\)"/,/^\\\.$/d' backup/data.sql`. Os backups novos já vêm sem elas.
+  - **O banco de destino precisa do login do Supabase tão novo quanto o do backup**, porque os dados das tabelas `auth.*` seguem as colunas dele. Um projeto Supabase novo já nasce na versão mais nova; o Supabase local da CLI costuma estar atrás e falha com `column ... does not exist`.
+  - **Teste de restauração:** o fluxo `.github/workflows/restore-test.yml` restaura o backup mais recente num Supabase local, com este mesmo comando, e confere as linhas de cada tabela. Roda sozinho no dia 1 de cada mês e pelo botão **Run workflow**. Na primeira vez (29/11/2026) foi ele que achou os dois problemas acima. Ele lê a versão do login da produção pelas variáveis do repositório `SUPABASE_URL` e `SUPABASE_PUBLISHABLE_KEY`, que são públicas.
+
   O GitHub desliga fluxos agendados de repositórios sem atividade há 60 dias e avisa por e-mail; basta reativar na aba Actions. Se o backup falhar, o GitHub também avisa por e-mail.
 - **Configuração fora do código:** o painel do Supabase Auth (cadastro e provedor de e-mail desligados desde a v2.0) e as variáveis de ambiente da Vercel não são versionados. Uma versão anterior à v2.0 não tem login, então não depende deles.
 
