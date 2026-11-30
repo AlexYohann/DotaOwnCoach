@@ -82,10 +82,11 @@ jobs:
           supabase init < /dev/null
           find . -maxdepth 3 -type f | sort
           # Mesma versão principal do banco de produção (Postgres 17).
-          cfg=$(find . -maxdepth 3 -type f -name '*.toml' | head -n 1)
+          # A CLI 3.4 gera config.jsonc; versões antigas, config.toml.
+          cfg=$(find supabase -maxdepth 1 -type f \( -name 'config.toml' -o -name 'config.jsonc' \) | head -n 1)
           test -n "$cfg"
-          sed -i 's/^major_version = .*/major_version = 17/' "$cfg"
-          grep -n '^major_version' "$cfg" || true
+          sed -E -i 's/("?major_version"?[[:space:]]*[:=][[:space:]]*)[0-9]+/O/' "$cfg"
+          grep -n 'major_version' "$cfg"
           supabase start
           db=$(docker ps --filter 'name=supabase_db_' --format '{{.Names}}' | head -n 1)
           test -n "$db"
