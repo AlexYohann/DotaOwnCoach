@@ -1,0 +1,149 @@
+# Teste de restauração do backup do banco.
+#
+# Por quê: um backup que nunca foi restaurado é só uma esperança. Este fluxo
+# pega o backup mais recente do fluxo "Backup do banco", abre com a senha,
+# sobe um Supabase vazio (o mesmo da CLI local, em Docker, nesta máquina do
+# GitHub), restaura com O MESMO comando do README ("Como voltar uma versão")
+# e confere, tabela por tabela, se entrou o número de linhas que está no
+# arquivo. Nada sai daqui: o banco restaurado some quando o fluxo termina.
+#
+# O repositório é público, então o log é público: ele mostra só nomes de
+# tabela e contagens. A saída do psql (que, num erro de COPY, repete a linha
+# com os dados) vai para um arquivo e só as linhas de ERROR aparecem.
+name: Teste de restauração do backup
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [restore-test]
+    paths: [.github/workflows/restore-test.yml]
+
+permissions:
+  contents: read
+  actions: read # baixar o artefato de outra execução
+
+concurrency:
+  group: restore-test
+  cancel-in-progress: true
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Conferir o segredo
+        run: |
+          if [ -z "$BACKUP_PASSPHRASE" ]; then
+            echo "::error::Falta o segredo BACKUP_PASSPHRASE."
+            exit 1
+          fi
+
+      - name: Achar o backup mais recente
+        run: |
+          set -euo pipefail
+          id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow backup-db.yml \
+            --status success -L 1 --json databaseId --jq '.[0].databaseId')
+          test -n "$id"
+          echo "Execução do backup: $id"
+          echo "BACKUP_RUN_ID=$id" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ env.BACKUP_RUN_ID }}
+          github-token: ${{ github.token }}
+          path: artifact
+
+      - name: Abrir o backup
+        run: |
+          set -euo pipefail
+          f=$(find artifact -name '*.tar.gz.gpg' | head -n 1)
+          test -n "$f"
+          echo "Arquivo: $(basename "$f")"
+          gpg --batch --quiet --decrypt --passphrase-fd 3 "$f" 3<<<"$BACKUP_PASSPHRASE" | tar -xzf -
+          ls -l backup
+
+      # Mesma versão do fluxo de backup.
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 3.1.0
+
+      - name: Subir um Supabase vazio
+        run: |
+          set -euo pipefail
+          mkdir alvo && cd alvo
+          supabase init < /dev/null
+          # Mesma versão principal do banco de produção (Postgres 17).
+          sed -i 's/^major_version = .*/major_version = 17/' supabase/config.toml
+          supabase start
+          db=$(docker ps --filter 'name=supabase_db_' --format '{{.Names}}' | head -n 1)
+          test -n "$db"
+          echo "DB_CONTAINER=$db" >> "$GITHUB_ENV"
+
+      - name: Restaurar (comando do README)
+        run: |
+          set -euo pipefail
+          docker cp backup "$DB_CONTAINER":/tmp/backup
+          if ! docker exec "$DB_CONTAINER" psql \
+              "postgresql://postgres:postgres@127.0.0.1:5432/postgres" \
+              --single-transaction --variable ON_ERROR_STOP=1 \
+              --file /tmp/backup/roles.sql --file /tmp/backup/schema.sql \
+              --command 'SET session_replication_role = replica' \
+              --file /tmp/backup/data.sql > restore.log 2>&1; then
+            echo "::error::A restauração falhou. Linhas de erro (sem os dados):"
+            grep -E 'ERROR|FATAL' restore.log | cut -c1-300
+            exit 1
+          fi
+          echo "Restauração concluída. Comandos executados:"
+          grep -E '^(COPY|CREATE|ALTER|SET)' restore.log | awk '{print $1}' | sort | uniq -c
+
+      - name: Conferir as linhas de cada tabela
+        run: |
+          set -euo pipefail
+          # Linhas de cada bloco COPY do arquivo (uma linha = um registro;
+          # quebras de linha dentro do valor vêm escapadas como \n).
+          awk '/^COPY /{t=$2; n=0; dentro=1; next}
+               dentro && /^\\\.$/{print t, n; dentro=0; next}
+               dentro{n++}' backup/data.sql > esperado.txt
+          falhou=0
+          printf '%-45s %10s %10s\n' tabela arquivo banco
+          while read -r tabela n; do
+            banco=$(docker exec "$DB_CONTAINER" psql \
+              "postgresql://postgres:postgres@127.0.0.1:5432/postgres" \
+              -tAc "select count(*) from $tabela")
+            marca=""
+            if [ "$banco" != "$n" ]; then marca="  <-- DIFERENTE"; falhou=1; fi
+            printf '%-45s %10s %10s%s\n' "$tabela" "$n" "$banco" "$marca"
+          done < esperado.txt
+          if [ "$falhou" = 1 ]; then
+            echo "::error::Alguma tabela não recebeu todas as linhas do backup."
+            exit 1
+          fi
+
+      - name: Conferir o essencial do site
+        run: |
+          set -euo pipefail
+          q() {
+            docker exec "$DB_CONTAINER" psql \
+              "postgresql://postgres:postgres@127.0.0.1:5432/postgres" -tAc "$1"
+          }
+          falhou=0
+          checa() { # descrição, consulta que devolve t/f
+            r=$(q "$2")
+            if [ "$r" = "t" ]; then echo "ok    $1"; else echo "FALHA $1"; falhou=1; fi
+          }
+          checa "usuários do login (auth.users) restaurados" \
+            "select count(*) > 0 from auth.users"
+          checa "todo usuário tem perfil com conta Steam" \
+            "select not exists (select 1 from auth.users u left join public.profiles p on p.id = u.id where p.account_id is null)"
+          checa "RLS ligado em todas as tabelas do schema public" \
+            "select bool_and(relrowsecurity) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r'"
+          checa "4 políticas do diário (match_notes)" \
+            "select count(*) = 4 from pg_policies where schemaname = 'public' and tablename = 'match_notes'"
+          checa "funções search_pros e claim_peers_refresh" \
+            "select count(distinct proname) = 2 from pg_proc where pronamespace = 'public'::regnamespace and proname in ('search_pros', 'claim_peers_refresh')"
+          checa "busca de pro players responde" \
+            "select count(*) >= 0 from public.search_pros('ame')"
+          exit "$falhou"
