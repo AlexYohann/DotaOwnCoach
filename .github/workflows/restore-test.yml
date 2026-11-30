@@ -87,7 +87,19 @@ jobs:
           test -n "$cfg"
           sed -E -i 's/("?major_version"?[[:space:]]*[:=][[:space:]]*)[0-9]+/\117/' "$cfg"
           grep -n 'major_version' "$cfg"
+          # O login (GoTrue) do Supabase hospedado é atualizado antes da imagem
+          # local, e o COPY de auth.* exige as mesmas colunas: sobe o GoTrue
+          # na versão que a produção usa agora (a CLI lê este arquivo).
+          # SUPABASE_URL e SUPABASE_PUBLISHABLE_KEY são variáveis (não
+          # segredos) do repositório: os dois já vão no JavaScript do site.
+          v=$(curl -sf -m 15 -H "apikey: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}" \
+            "${{ vars.SUPABASE_URL }}/auth/v1/health" | jq -r .version)
+          case "$v" in v2.*) ;; *) echo "::error::Versão do GoTrue da produção não lida: '$v'"; exit 1;; esac
+          echo "GoTrue da produção: $v"
+          mkdir -p supabase/.temp
+          echo "$v" > supabase/.temp/gotrue-version
           supabase start
+          docker ps --format '{{.Image}}' | grep -i gotrue
           db=$(docker ps --filter 'name=supabase_db_' --format '{{.Names}}' | head -n 1)
           test -n "$db"
           echo "DB_CONTAINER=$db" >> "$GITHUB_ENV"
