@@ -104,6 +104,22 @@ jobs:
           test -n "$db"
           echo "DB_CONTAINER=$db" >> "$GITHUB_ENV"
 
+      - name: O que tem no backup
+        run: |
+          set -euo pipefail
+          # Linhas de cada bloco COPY do arquivo (uma linha = um registro;
+          # quebras de linha dentro do valor vêm escapadas como \n).
+          awk '/^COPY /{t=$2; n=0; dentro=1; next}
+               dentro && /^\\\.$/{print t, n; dentro=0; next}
+               dentro{n++}' backup/data.sql > esperado.txt
+          awk '{printf "%-45s %10s\n", $1, $2}' esperado.txt
+          echo "--- dono e permissões de storage.buckets_vectors no banco vazio:"
+          docker exec "$DB_CONTAINER" psql \
+            "postgresql://postgres:postgres@127.0.0.1:5432/postgres" -tAc \
+            "select tableowner from pg_tables where schemaname='storage' and tablename='buckets_vectors';
+             select grantee || ':' || string_agg(privilege_type, ',') from information_schema.role_table_grants
+              where table_schema='storage' and table_name='buckets_vectors' group by grantee;" || true
+
       - name: Restaurar (comando do README)
         run: |
           set -euo pipefail
@@ -124,11 +140,6 @@ jobs:
       - name: Conferir as linhas de cada tabela
         run: |
           set -euo pipefail
-          # Linhas de cada bloco COPY do arquivo (uma linha = um registro;
-          # quebras de linha dentro do valor vêm escapadas como \n).
-          awk '/^COPY /{t=$2; n=0; dentro=1; next}
-               dentro && /^\\\.$/{print t, n; dentro=0; next}
-               dentro{n++}' backup/data.sql > esperado.txt
           falhou=0
           printf '%-45s %10s %10s\n' tabela arquivo banco
           while read -r tabela n; do
