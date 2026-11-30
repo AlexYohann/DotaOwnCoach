@@ -65,10 +65,14 @@ jobs:
           gpg --batch --quiet --decrypt --passphrase-fd 3 "$f" 3<<<"$BACKUP_PASSPHRASE" | tar -xzf -
           ls -l backup
 
-      # Mesma versão do fluxo de backup.
+      # CLI mais nova (não a 3.1.0 fixa do backup): o banco vazio tem de ter
+      # o schema `auth` tão novo quanto o da produção, senão o COPY das
+      # tabelas do login falha por coluna que ainda não existe (aconteceu no
+      # 1º teste, 2026-11-29: auth.custom_oauth_providers.client_auth_method).
+      # Um projeto Supabase novo de verdade já nasce com a versão mais nova.
       - uses: supabase/setup-cli@v1
         with:
-          version: 3.1.0
+          version: latest
 
       - name: Subir um Supabase vazio
         run: |
