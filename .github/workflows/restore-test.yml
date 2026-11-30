@@ -19,6 +19,11 @@ on:
   schedule:
     - cron: "0 9 1 * *" # dia 1, 09:00 UTC (o backup roda às 07:00)
   workflow_dispatch: # botão "Run workflow"
+    inputs:
+      backup_run_id:
+        description: "ID da execução do 'Backup do banco' a testar (vazio = a mais recente)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -43,11 +48,18 @@ jobs:
             exit 1
           fi
 
-      - name: Achar o backup mais recente
+      - name: Achar o backup
+        env:
+          ESCOLHIDO: ${{ inputs.backup_run_id }}
         run: |
           set -euo pipefail
-          id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow backup-db.yml \
-            --status success -L 1 --json databaseId --jq '.[0].databaseId')
+          if [ -n "${ESCOLHIDO:-}" ]; then
+            case "$ESCOLHIDO" in *[!0-9]*) echo "::error::ID inválido"; exit 1;; esac
+            id="$ESCOLHIDO"
+          else
+            id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow backup-db.yml \
+              --status success -L 1 --json databaseId --jq '.[0].databaseId')
+          fi
           test -n "$id"
           echo "Execução do backup: $id"
           echo "BACKUP_RUN_ID=$id" >> "$GITHUB_ENV"
@@ -66,6 +78,14 @@ jobs:
           echo "Arquivo: $(basename "$f")"
           gpg --batch --quiet --decrypt --passphrase-fd 3 "$f" 3<<<"$BACKUP_PASSPHRASE" | tar -xzf -
           ls -l backup
+          # Mesmo comando do README para backups de antes de 30/11/2026 (com
+          # as duas tabelas do Storage que o `postgres` não pode restaurar).
+          # Nos backups novos não muda nada; assim o teste vale para os dois.
+          antes=$(grep -cE '^COPY "storage"."(buckets_vectors|vector_indexes)"' backup/data.sql || true)
+          sed -i '/^COPY "storage"."\(buckets_vectors\|vector_indexes\)"/,/^\\\.$/d' backup/data.sql
+          depois=$(grep -cE '^COPY "storage"."(buckets_vectors|vector_indexes)"' backup/data.sql || true)
+          echo "Blocos do Storage sem permissão: $antes no arquivo, $depois depois do sed do README"
+          test "$depois" = 0
 
       # CLI mais nova (não a 3.1.0 fixa do backup): o banco vazio tem de ter
       # o schema `auth` tão novo quanto o da produção, senão o COPY das
@@ -173,6 +193,6 @@ jobs:
             "select count(*) = 4 from pg_policies where schemaname = 'public' and tablename = 'match_notes'"
           checa "funções search_pros e claim_peers_refresh" \
             "select count(distinct proname) = 2 from pg_proc where pronamespace = 'public'::regnamespace and proname in ('search_pros', 'claim_peers_refresh')"
-          checa "busca de pro players responde" \
-            "select count(*) >= 0 from public.search_pros('ame')"
+          checa "busca de pro players acha alguém ('ame')" \
+            "select count(*) > 0 from public.search_pros('ame')"
           exit "$falhou"
